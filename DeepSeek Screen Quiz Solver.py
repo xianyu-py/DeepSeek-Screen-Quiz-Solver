@@ -1,8 +1,4 @@
 import os
-
-# 规避 PaddlePaddle 3.3.x 在 Windows CPU 上 PIR + oneDNN 的已知兼容 bug（必须在导入 paddleocr 之前设置）
-os.environ.setdefault("FLAGS_enable_pir_api", "0")
-
 import pyautogui# 屏幕截图与鼠标控制
 from PIL import Image
 import cv2  # 图像通道转换，供 PaddleOCR 使用
@@ -17,6 +13,35 @@ import re
 import numpy as np
 
 pyautogui.PAUSE = 0.2  # 每次 pyautogui 动作后自动停顿 0.2 秒，让操作更稳
+
+# 规避 PaddlePaddle 3.3.x 在 Windows CPU 上 PIR + oneDNN 的已知兼容 bug（必须在导入 paddleocr 之前设置）
+os.environ.setdefault("FLAGS_enable_pir_api", "0")
+
+# ================= 控制台输入串行化（多线程安全） =================
+# 主线程提示与 Q 键确认线程可能同时 input()，行输入会被不确定地抢走；
+# 用锁保证同一时刻只有一个提示在读输入，并记录"是否有提示挂起"。
+
+_console_lock = threading.Lock()
+_prompt_lock = threading.Lock()
+_prompt_count = 0
+
+
+def console_input(text=""):
+    global _prompt_count
+    with _prompt_lock:
+        _prompt_count += 1
+    try:
+        with _console_lock:
+            return input(text)
+    finally:
+        with _prompt_lock:
+            _prompt_count -= 1
+
+
+def prompt_busy():
+    """当前是否有提示正在等待控制台输入"""
+    with _prompt_lock:
+        return _prompt_count > 0
 
 # ================= 预先写好的提示词（原样发给模型） =================
 PROMPT = """当接收到图片信息后，识别并解答图中的一道单选题，允许联网搜索。
@@ -38,11 +63,11 @@ def acquire():
     global client
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
-        api_key = input("请输入你的 DeepSeek API 密钥：").strip()
+        api_key = console_input("请输入你的 DeepSeek API 密钥：").strip()
     client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
 
     while True:
-        mode = input(
+        mode = console_input(
             "请选择工作模式：\n"
             "  1 = 自动点击模式（识别答案后自动移动鼠标并点击）\n"
             "  2 = 仅识别模式（只在控制台显示答案，不移动鼠标，适合调试）\n"
@@ -75,31 +100,58 @@ def clean_answer(raw):
 
 
 def ask_ai(screenshot: Image.Image) -> str:
-    """把截图发给 deepseek-flash，返回清洗后的 6 个值之一"""
+    """把截图发给 deepseek-flash，返回清洗后的 6 个值之一；API 失败时交互式修复后重试"""
+    global client
     buffer = io.BytesIO()
     screenshot.save(buffer, format="PNG")
     image_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("utf-8")
-
-    try:
-        response = client.chat.completions.create(
-            model="deepseek-flash",
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                        {"type": "text", "text": PROMPT},
-                    ],
-                }
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": image_url}},
+                {"type": "text", "text": PROMPT},
             ],
-            extra_body={"thinking": {"type": "disabled"}},  # 关闭思考模式
-        )
-        content = response.choices[0].message.content
-        print(f"[AI 原始返回] {content!r}")
-        return clean_answer(content)
-    except Exception as error:
-        print(f"[AI 调用失败] {type(error).__name__}: {error}")
-        return "error"
+        }
+    ]
+
+    while True:
+        try:
+            response = client.chat.completions.create(
+                model="deepseek-flash",
+                messages=messages,
+                extra_body={"thinking": {"type": "disabled"}},  # 关闭思考模式
+            )
+            content = response.choices[0].message.content
+            print(f"[AI 原始返回] {content!r}")
+            return clean_answer(content)
+        except Exception as error:
+            print(f"[AI 调用失败] {type(error).__name__}: {error}")
+            if "Authentication" in type(error).__name__:
+                print("  密钥无效或已被拒绝，需要重新输入正确的 API 密钥。")
+            elif "APIConnection" in type(error).__name__:
+                print("  通常是网络/代理问题，也可能是密钥错误，建议先重输密钥再试。")
+            choice = console_input(
+                "如何处理？\n"
+                "  1 = 重新输入 API 密钥并重试\n"
+                "  2 = 不换密钥，直接重试\n"
+                "  3 = 放弃本题（返回 error，继续答题）\n"
+                "请选择（1/2/3）："
+            ).strip()
+            if choice == "3":
+                return "error"
+            if choice == "1":
+                while True:
+                    new_key = console_input("请输入正确的 DeepSeek API 密钥（一般以 sk- 开头）：").strip()
+                    if new_key:
+                        break
+                    print("密钥不能为空，请重新输入。")
+                if not new_key.startswith("sk-"):
+                    print("[提示] 该密钥不以 sk- 开头，请确认没有输错。")
+                client = OpenAI(api_key=new_key, base_url="https://api.deepseek.com")
+                print("API 客户端已更新，正在重试…")
+            else:
+                print("正在重试…")
 
 # ================= PaddleOCR 封装 =================
 
@@ -214,13 +266,13 @@ def countdown(seconds: int, message: str):
 
 
 def pick_region(name: str):
-    """框选区域：左上角、右下角各按一次回车，各带 3 秒倒计时"""
+    """框选区域：左上角、右下角各按一次回车，各带 1 秒倒计时"""
     print(f"\n===== 框选【{name}】=====")
-    input(f" 把鼠标移到【{name}】的左上角，按回车")
-    countdown(3, "请勿移动鼠标，")
+    console_input(f" 把鼠标移到【{name}】的左上角，按回车")
+    countdown(1, "请勿移动鼠标，")
     x1, y1 = pyautogui.position()
-    input(f" 把鼠标移到【{name}】的右下角，按回车")
-    countdown(3, "请勿移动鼠标，")
+    console_input(f" 把鼠标移到【{name}】的右下角，按回车")
+    countdown(1, "请勿移动鼠标，")
     x2, y2 = pyautogui.position()
     region = (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
     print(f" ✓ 已记录【{name}】：left={region[0]}, top={region[1]}, width={region[2]}, height={region[3]}")
@@ -232,38 +284,42 @@ QUESTION_PROMPT = "题目范围"
 OPTION_PROMPT = "选项区域（把 A、B、C、D 四个选项一起框进来，不用逐个录坐标）"
 
 
-def select_all_regions():
+def select_all_regions(pattern):
     regions = {}
     regions["item"] = pick_region(ITEM_PROMPT)
     regions["question"] = pick_region(QUESTION_PROMPT)
-    regions["options"] = pick_region(OPTION_PROMPT)
+    if pattern:
+        regions["options"] = pick_region(OPTION_PROMPT)
+    else:
+        regions["options"] = None
+        print("\n（仅识别模式不需要选项区域，已跳过框选）")
     return regions
 
 
-def ask_confirm(prompt="就绪了吗？（Y/y 或 N/n）"):
+def ask_confirm(prompt):
     while True:
-        answer = input(prompt).strip().lower()
+        answer = console_input(prompt).strip().lower()
         if answer == "y":
             return True
-        if answer == "n":
+        else:
+            print("就绪了就输入 Y/y 哦 ")
             return False
-        print("请输入 Y/y 或 N/n。")
 
 
-def reconfigure_regions(regions):
+def reconfigure_regions(regions, pattern):
     """error 后允许用户单独重新框选任意区域，不必重启程序"""
     print("\n===== 重新调整区域 =====")
     if ask_confirm("是否重新框选题号区域？（Y/y 或 N/n）"):
         regions["item"] = pick_region(ITEM_PROMPT)
     if ask_confirm("是否重新框选题目范围？（Y/y 或 N/n）"):
         regions["question"] = pick_region(QUESTION_PROMPT)
-    if ask_confirm("是否重新框选选项区域？（Y/y 或 N/n）"):
+    if pattern and ask_confirm("是否重新框选选项区域？（Y/y 或 N/n）"):
         regions["options"] = pick_region(OPTION_PROMPT)
     print("区域调整完成。")
     return regions
 
 
-def screen1(item_region):
+def screen1(item_region, verbose=True):
     """事件 screen-1：识别题号，支持 '24/100' 形式，只取斜杠左边"""
     lines = ocr_lines(screenshot_bgr(item_region))
     raw_text = " | ".join(text for text, _ in lines)
@@ -281,7 +337,8 @@ def screen1(item_region):
                 number = int(match.group(0))
                 break
 
-    print(f"[screen-1] OCR 原文：{raw_text!r}，题号：{number}")
+    if verbose:
+        print(f"[screen-1] OCR 原文：{raw_text!r}，题号：{number}")
     return raw_text, number
 
 
@@ -398,6 +455,7 @@ def click_option(label, option_region):
     pyautogui.moveTo(x, y, duration=0.2)         # 先显式移动到目标坐标
     time.sleep(0.15)                             # 移动与点击之间的短暂延迟
     pyautogui.click()
+    pyautogui.moveTo(pyautogui.size()[0]-1,y,duration=0.3)
     time.sleep(0.3)
 
 
@@ -426,28 +484,54 @@ def answer_question(regions, pattern):
 # ================= 第六步：Q 键退出监听 =================
 
 exit_event = threading.Event()
+stop_event = threading.Event()   # 用户确认退出后置位，主线程据此 break 结束程序
+_last_q_time = None              # 上一次按下 Q 的时间，用于判断 3 秒内连按两次
+_q_down = False                  # Q 是否仍被按住，过滤长按产生的自动重复按键
 
 
 def confirm_exit():
     """子线程：询问是否确认退出"""
-    answer = input("\n你按下了 Q 键，确定要退出吗？（Y/y 或 N/n）").strip().lower()
+    answer = console_input("\n你按下了 Q 键，确定要退出吗？（Y/y 或 N/n）").strip().lower()
     if answer == "y":
-        print("已确认退出，程序结束。")
-        os._exit(0)
+        print("已确认退出，程序即将结束。")
+        stop_event.set()     # 通知主线程退出主循环；本线程随之返回结束
+        return
     exit_event.clear()
     print("已取消退出，继续答题…")
 
 
 def on_press(key):
+    global _last_q_time, _q_down
     # 字母键是 KeyCode 对象，字符要从 key.char 取；特殊键没有 char 属性，用 getattr 兜底
     char = getattr(key, "char", None)
-    if isinstance(char, str) and char.lower() == "q" and not exit_event.is_set():
+    if not (isinstance(char, str) and char.lower() == "q"):
+        return
+    if _q_down:                 # 过滤长按 Q 时系统产生的自动重复按键
+        return
+    _q_down = True
+
+    if prompt_busy():           # 有提示挂起时忽略 Q：防止抢输入，也防止输入内容里的 q 误触发
+        return
+
+    now = time.monotonic()
+    if _last_q_time is not None and now - _last_q_time <= 3.0:
         exit_event.set()
-        threading.Thread(target=confirm_exit, daemon=True).start()
+        stop_event.set()
+        print("\n检测到 3 秒内连按两次 Q，程序即将结束。")
+        return False            # 返回 False，停止键盘监听线程
+
+    _last_q_time = now          # 第一次按 Q：只记录时间，等待第二次
+
+
+def on_release(key):
+    global _q_down
+    char = getattr(key, "char", None)
+    if isinstance(char, str) and char.lower() == "q":
+        _q_down = False
 
 
 def start_keyboard_listener():
-    listener = keyboard.Listener(on_press=on_press)
+    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.start()
     return listener
 
@@ -458,17 +542,16 @@ def main():
     print("=" * 64)
     print(" DeepSeek 屏幕单选题自动作答工具")
     print("=" * 64)
-    print("提示：运行过程中随时可按 Q 键请求退出。")
+    print("提示：运行过程中 3 秒内连按两次 Q 键即可退出。")
 
     init_ocr()
     pattern = acquire()          # pattern = 鼠标答题开关（True 点击 / False 只显示）
 
-    regions = select_all_regions()
+    regions = select_all_regions(pattern)
 
-    start_keyboard_listener()
+    listener = start_keyboard_listener()   # 保留引用，退出时好停掉
 
-    print("\n请切换到答题页面，并确认已按『必要设置』调整好界面。")
-    prompt = "就绪了吗？（Y/y 或 N/n）"
+    prompt = "就绪了吗？（Y/y）"
     if not ask_confirm(prompt):
         while not ask_confirm(prompt):
             pass
@@ -482,11 +565,15 @@ def main():
 
     zero_count = 0
     reminded = False  # 仅识别模式：当前这道题是否已提示过"请手动勾选"
+    quiet = False     # 仅识别模式：提醒打印后转入静默轮询，避免 [screen-1] 刷屏
     while True:
-        while exit_event.is_set():                         # 主线程在每次循环开头检查 Q 键
+        while exit_event.is_set() and not stop_event.is_set():   # Q 暂停等待确认；已确认退出则直接跳出
             time.sleep(0.2)
+        if stop_event.is_set():
+            print("\n已退出答题主循环，程序结束。")
+            break
 
-        new_raw, new_number = screen1(regions["item"])
+        new_raw, new_number = screen1(regions["item"], verbose=not quiet)
 
         advanced = (
             old_number is not None
@@ -497,6 +584,9 @@ def main():
             advanced = True
 
         if advanced:
+            if quiet:                                      # 静默等待中检测A到变化，补打一行便于确认
+                print(f"[screen-1] OCR 原文：{new_raw!r}，题号：{new_number}")
+            quiet = False
             old_raw, old_number = new_raw, new_number
             zero_count = 0
             reminded = False
@@ -514,13 +604,14 @@ def main():
                         print(f"\n[仅识别模式] 本题 AI 返回 {current_answer}，无法给出答案，请手动作答。")
                     print("程序会一直等待题号变化，不会催促你调整区域（随时可按 Q 退出）。")
                     reminded = True
+                    quiet = True                           # 从下一次轮询起静默，只等题号变化
                 time.sleep(1)
                 continue
             zero_count += 1
             if zero_count >= 3:
                 print("\n[error] 题号连续 3 次没有变化，程序一直停留在这道题上。")
                 print("可能原因：题号区域框得太小（如 14/100 只框到了 1）、界面被遮挡、页面卡住。")
-                regions = reconfigure_regions(regions)     # 不用重启，直接重新框选
+                regions = reconfigure_regions(regions, pattern)     # 不用重启，直接重新框选
                 if not ask_confirm(prompt):
                     while not ask_confirm(prompt):
                         pass
@@ -534,6 +625,7 @@ def main():
             else:
                 time.sleep(3)
 
+    listener.stop()   # 主循环退出后停掉键盘监听，程序正常结束
 
 if __name__ == "__main__":
     main()
